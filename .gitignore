@@ -1,0 +1,12 @@
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Local captures and dumps — scrub and review before committing anything
+*.bin
+*.dump
+captures/
+console-logs/
