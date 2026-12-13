@@ -134,3 +134,19 @@ This is **defensive and educational security research** into the PlayStation 5 p
 ## Credits
 
 Built on the work of the wider PS5 research scene. The userland code-execution technique and several offsets derive from public scene research (notably galberik's userland work); the implementation here is independent, and third-party-derived techniques keep their attribution in the relevant files. Thanks to every tester and contributor who ran a bench or a replication over the weeks this has been public.
+
+---
+
+## Repository contents
+
+This repository currently contains documentation only:
+
+- `README.md` — project overview
+- `CHANGELOG.md` — research changelog
+- `CONTRIBUTORS.md` — contributor credits
+- `TODO.md` — PS5 14.10 kernel research priorities
+- `docs/AMIR.md` — document converted to Markdown
+
+Directories referenced above such as `exploit/`, `findings/`, `POCs/` and
+`tools/` are not included in this repository, so links to them will not
+resolve here.
