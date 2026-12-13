@@ -1,0 +1,612 @@
+# Changelog
+
+## Phase 25 — Offline 13.60 handler decode + copyout reachability (2026-10-23)
+
+- Ghidra 12.2 headless project over `kernel_text.bin` (25,617 functions); new
+  `tools/offline/` tooling (thunk resolver, copyout classifier, reachability scanner)
+- Decoded contracts: 591 `dynlib_dlsym` (UNGATED kernel-side symbol resolution —
+  top live candidate), 604 `dl_get_metadata` + 536 shared path (authid triple,
+  metadata-blob copyout), 636 `set_timezone_info` (bit-62, no-op for game creds),
+  656 `dynlib_get_info_for_libdbg` (debug-unit gate, 0x160 struct with segment
+  table), 660 `dynlib_get_info2` (no gate), 593 struct-filler internals
+- Error-code reconciliation: positive SCE return codes map to the userland -1/errno
+  shape — errno capture is now a decoded discriminator
+- Copyout reachability: all 514 copyout sites mapped; 64 reachable from Sony
+  handlers, each tagged with its gate and 14.10 status
+- Live-probe priorities for the next session in `findings/OFFLINE_HANDLER_DECODE_2026-10-23.md`
+
+## Phase 23 — Offline ioctl catalog (2026-10-21)
+
+- Console unreachable from the research host (port 9026 closed, no route); offline work continued.
+- Recovered the full 13.60 capture set from git blobs (kernel_text.bin 15MB, kernel_data.bin 4MB) into `findings/dumps_13.60/` analysis.
+- `tools/extract_ioctl_catalog.py`: scan + capstone verification of ioctl dispatchers in 13.60 kernel text; 9 verified dispatchers, 57-code curated list (`findings/IOCTL_CATALOG_13_60.md`).
+- Probe 271a prepared: ioctl command-code matrix over 10 openable /dev nodes (companion to PR #74's device inventory).
+- Queue when the console returns: 58a (msync CVE-2026-49418 reachability), 271a, 243a (thread slot reclaim).
+- Offline: syscalls 528-531/537 are nosys slots on 13.60; 532 is real (narg 5, permission gate 0x2aa, type bitmask 0x800003d4/0x2a). Probe 272a prepared (`findings/SYSCALL_532_13_60_ANALYSIS.md`).
+- Offline: extracted the full 454 umtx 27-op jump table from the 13.60 capture (ops 0/1 stubbed EOPNOTSUPP, 26 stubbed, table+CFI check documented; `findings/UMTX_OPS_13_60.md`). Probe 273a prepared: op5 waiter vs mmap MAP_FIXED mapping replacement race.
+- Offline: re-read the 13.60 set_mcontext (rva 0xa0ac60) via the recovered text — the context CS field is never read; SS is copied raw. Resolves the 189a contradiction and retires the CS missing-mask narrative; probe 274a prepared.
+- Offline: resolved all 58 sysent tail thunks (677-734) from the 13.60 CSV against the recovered text - 53 real (wait6, cap_*, pipe2, ppoll, numa_*, apr_*, mmap2, virtual_query_by_pid...), 695-699 nosys. Probe 275a prepared: real-args calls into the 14.10 kill range.
+- Offline: decoded syscall 728 virtual_query_by_pid argument shape from its 13.60 handler (pid/addr/flags-0x20000/outbuf/count, two gates). Probe 275b prepared.
+- Offline: decoded the Sony AIO family from the 13.60 capture - 661/668 are nosys stubs, 669 submit_cmd takes (cmd{1,2}, buf, size>=0x81, type{1,2,3}), 670 init takes zeros; 14.10 sweep already showed 670 returning 0. Probe 276a prepared (Relapse surface recheck; see findings/AIO_FAMILY_13_60_DECODE.md).
+- Offline: decoded syscall 725 mmap2 (6-arg mapping variant, extended flag forms, 0x200000 special path, proc+0xc81 gate). Probe 277a prepared: W^X policy through the second mapping entry point.
+- Probe 278a prepared: CClosure control-return gadget ladder (ret / xor-eax-eax / pop-rdi) on rawequal +0x20 with 56c's parser and restore discipline - the Lua stack readback variant is the new primitive.
+
+## Phase 22 — Device inventory, ioctl surface, JSC corpus, UMTX high ops (2026-10-21)
+
+### PRs #74–#75 review summary
+
+- **34 of 76 /dev nodes open from game process** (PR #74, ng643): First real `/dev` listing via `getdirentries`(196) reveals 32-bit dirent layout (u32/u16/u8/u8). Open: `gc`, `dce`, `ajm`, `ajmi`, `rng`, `gic`, `notification0/6/7`, `camera`, `usb`, `usbctl`, `dmem0-2`, HMD sets, `bt`, `hid`, plus standard nodes. `ioctl(54)` reaches all 34 drivers — they reject commands, not the kernel. Command encoding is not small integers; needs driver table.
+- **AIO(661) confirmed dead with real fd** (PR #74, ng643): `/dev/zero` fd + full `aiocb` struct still kills. Third argument shape tested. Dead.
+- **UMTX ops 16-22 all block** (PR #74, ng643): Sentinel-word experiments show ops 18-21 leave words untouched (thread didn't return). op 19 wrote 0x1 non-deterministically in one run. Blocked/returned threads indistinguishable.
+- **518-case JSC crash corpus ready** (PR #75, ng643): `webkit_crash_corpus.py` scrapes 397 WebKit commits after Safari 17.0 branch, extracts 518 JS test cases. p172 iframe runner built. Popup isolation dead (all kill WebProcess). **No cases run on console yet — high potential.**
+
+### New dead ends added
+- Device ioctl sweep (all 34 open nodes, commands 0x00-0xFF return -1)
+- AIO(661) with real fd on /dev/zero — still kills
+- UMTX ops 18-21 block unreadably
+- WebKit popup isolation (all methods kill WebProcess)
+
+### TODOs from this review
+1. **Targeted device ioctl research** — need Sony command codes from 13.60 Ghidra for gc/dce/gic/camera/notification drivers
+2. **Run JSC corpus (p172)** — 518 cases targeting post-Safari-17.0 WebKit bugs
+3. **Repeat UMTX op 19** — non-deterministic 0x1 write deserves more samples
+
+## Phase 21 — Object families, thread budget, netcontrol closure, msync fix (2026-10-21)
+
+### PRs #69–#72 review summary
+
+- **★ msync syscall number corrected 226→65** (PR #70, DEM9N101): sysent rebuild from 13.60 dump shows entry 226 is nosys, real msync is 65 with sy_narg=3 and 16KB page-aligned MS_INVALIDATE path. Prevents a false negative on the CVE-2026-49418 device-pager UAF probe (58a). Also corrects fspacectl 580→572. **This is the gold: the device-pager UAF path via msync(65) on GPU-mmap pages is the next CVE-class test.**
+- **Netcontrol reference leak CONFIRMED — UAF is DEAD on 14.10** (PR #69, ng643): 12 probes (223a–234a) show register takes a socket reference that leaks on close-before-unregister. No double-free, no dangling pointer. The public Poops/ExploitNetControlImpl chain's precondition does not hold. ifindex -1 queue is permanently wedged until power cycle.
+- **Sony object families exhausted — all dead** (PR #72, ng643): 10 probes sweep jitshm(533/534), dl_get_list/info(535/536), osem(549–556), namedobj(557/558), set_vm_container(559), debug_init(560), suspend_process(561), evf set-vs-cancel race. Every family is unreachable, lacks name-keyed lookup, or is a no-op query.
+- **Thread budget measured + EVF clarified** (PR #71, ng643): 14 probes (235a–248a). Safe budget is ≤8 children. EVF holds exactly one waiter (second gets immediate refusal). thr_get_ucontext(634) writes nothing. blockpool_batch(657) returns status only. query_memory_protection(547) is userland-only — no KASLR oracle. 238a–240a crash retracted (probe bug, not kernel fault — fixed by parking child on `jmp $` gadget).
+
+### New dead ends added
+- netcontrol(99) netevent queue UAF (14.10 leaks reference, no free)
+- jitshm(533/534), osem(549–556), debug_init(560), suspend_process(561)
+- namedobj(557/558) name collision (not name-keyed, no UAF path)
+- thr_get_ucontext(634), blockpool_batch(657), query_memory_protection(547)
+
+### TODOs from this review
+1. **Run probe 58a** with corrected msync(65) — test CVE-2026-49418 device-pager UAF on GPU-mmap pages
+2. **Run probe 243a** (thread slot reclaim) — queued but never executed
+3. **Threaded UMTX PI-mutex races** with corrected parking pattern (≤8 children)
+4. **Multi-flag EVF waiter races** (one waiter per flag, N flags)
+5. **Syscalls 530–532, 537** still unmeasured from the Sony object range
+
+## Phase 19 — UMTX SHM reachability + thr_create CS=0x43 confirmation (2026-10-20)
+
+- **UMTX_OP_SHM(25) on syscall 454 CONFIRMED REACHABLE** (probe 151a): all sub-ops (create=1, destroy=4, alive=8) return 0 on 14.10. CVE-2024-43102 attack surface is open.
+- **thr_create CS=0x43 PREVENTS KERNEL PANIC** (probe 80a, 5 runs): zeroed ucontext panics (CS=0), but CS=0x43/SS=0x3B yields rv=-1 with real TIDs and no panic. Thread creation fails (rv=-1) but the process survives — the panic root cause (13.60 decompile PRs #30/#31) is confirmed on 14.10.
+- **PS5 mcontext offsets differ from standard FreeBSD**: MC_RIP=0x90, MC_CS=0x98, MC_RSP=0xA8, MC_SS=0xB0 (all -0x10 from textbook amd64). Probe 146a had wrong offsets — fixed layout needed.
+- **kernel.lua source dumped** (probe 150a): full ipv6_kernel_rw module, kernel_offset table, native.fcall/fcall_with_rax APIs confirmed.
+- **native.fcall_with_rax CONFIRMED WORKING**: getpid=0x22a, socket=0x16, close=0x0 all return correct values.
+- **Thrd_create (C11 threading) CONFIRMED**: 5+ concurrent threads, join works, Atomic_fetch_add_8 as entry point verified.
+- Probes 151b-151e crashed from resource exhaustion (too many allocs/pipes/fstat). 152a/153a designed with safety constraints.
+- New probes written: 152a (SHM heap race + GPU reclaim), 153a (threaded SHM race with Thrd_create)
+
+## Cross-link — related WebKit research (2026-10-19)
+
+- **README "Related WebKit Research" section** linking pastawithpesto/PS5-14.10-Jailbreak-Research as the browser side of the same 14.10 chain (their Stages 1-2 = WebKit corruption → R/W; this repo = userland/kernel side; their Stage 3/4 candidates validated against our ATTACK_SURFACE).
+- **WEBKIT_FINDINGS.md refreshed** with an "Updates Since This Snapshot" block: p156 corruption confirmed on a second independently-owned 14.10 console (bait-and-switch required, plain p142 survive does not hold), p160 Relapse death independently reproduced, CVE-2026-43715 CSSFontFace UAF device test deployed, their kernel audit (CVE-2026-45251 not yet assessed here), and the length-window audit cross-referenced.
+
+## Evidence correction — the umtx corpus called syscall 557, not `_umtx_op(454)` (2026-10-19)
+
+- **Phase-1/2 "umtx" probes (04, 10-13) and the first revision of probe 82a bound `sc_umtx_op` to syscall 557** — the 13.60 capture labels 557 as `namedobj_create` and 454 as `_umtx_op`. Probe 10's "SHM double-destroy OK" and "oversized robust accepted" findings described 557 calls and are inconsistent with FreeBSD `_umtx_op` semantics. See [findings/UMTX_454_EVIDENCE.md](findings/UMTX_454_EVIDENCE.md).
+- **454 is alive on 14.10:** probe 56i2's section [F] is the only saved 454 execution — op 5 (MUTEX_LOCK) ret=0 with a TID-shaped owner writeback, op 21 (NWAKE_PRIVATE) ret=0. Probe 56i's SHM(25)/WAKE2(22) sections never ran (capture ends in section B).
+- **UMTX_OP_SHM(25) and UMTX_OP_ROBUST_LISTS(26) were never exercised on 454**, and FreeBSD 11 reads their key/params pointer from `uaddr1` (4th positional arg) — a layout no earlier probe used. CVE-2024-43102 reachability is open, not answered.
+- Probe 110a prepared (`probes/phase19_umtx_454/110a_umtx_shm_reachability.lua`, CRASH_CLASS: LOW): correct-layout SHM lifecycle/churn, robust-lists registration, mutex owner readback, and a same-shape syscall 557 negative control.
+- Probe 82a repaired: `make_syscall(454)` binding, `SHM_DESTROY` flag corrected 3→4, SHM/ROBUST_LISTS arguments moved to the `uaddr1` position.
+- Updated ATTACK_SURFACE.md (`_umtx_op` row), PROBE_INDEX.md (rows 10-13, 56i, 56i2, 82a, 110a), and added `tools/test_umtx454_correction.py`.
+
+## WebKit — length-window audit (2026-10-19)
+
+- **Audit:** the p146 result `.length = 81400` on 100,000-character strings does not give an out-of-bounds read. `charCodeAt` is gated by `JSString::canGetIndex` (`i < length()`), so a smaller length narrows the readable window to 0-81399 instead of extending it past the 100,000-char buffer.
+- **Corrected** Finding 2/3 impact text and the status table in `findings/WEBKIT_FINDINGS.md`; the ASLR-leak stage is now marked blocked on length or data-pointer control.
+- **Noted** that `54g`'s OOB branch requires `len > STR_LEN` and cannot fire under the recorded p146 value.
+- **New probe** `probes/phase13_webkit/p161-length-window.js`: re-runs the p146 groom and measures the window directly (`LAST` at `len-1`, `TAIL` at index 99999, `PAST` at `len`, `SUB` to confirm the buffer). `?mode=pair` repeats the run with two identifier keys at identical source size to test whether the written length value is content-dependent.
+- **New doc** `findings/WEBKIT_LENGTH_WINDOW_AUDIT.md` with the arithmetic (`38348816 * 112 = 2^32 + 100096`), the JSC read path, and the three paths that would produce a real OOB primitive.
+
+## Phase 14c — Controlled Function Redirect Confirmed (2026-10-18)
+
+- **★★★ CONTROLLED CClosure REDIRECT PROVEN END-TO-END** (probe 56c)
+  - All 4 test redirects returned the target function's output:
+    - rawequal → rawget: `rawequal(t,"foo")` returned `"bar"`
+    - rawget → type: `rawget(42,"x")` returned `"number"`
+    - select → tostring: `select(42)` returned `"42"`
+    - rawequal → tostring: `rawequal(42)` returned `"42"`
+  - Write+restore cycles: 0.0001s each, all functions restored correctly
+  - **Critical insight:** `type()` cannot be redirected because `memory.write_dword` internally calls `type()` — non-VM functions (rawequal, rawget, select) redirect freely
+  - 56a/56b confirmed the type() hang mechanism; 56c solved it by targeting non-VM functions
+  - **This is a confirmed arbitrary code execution primitive with controlled dispatch and return**
+- Updated FINDINGS.md with Finding 82
+- Updated PROBE_INDEX.md with 56c results
+
+## Phase 14b — CClosure Function Pointer Confirmed (2026-10-18)
+
+- **★★★ BREAKTHROUGH: CClosure +0x20 confirmed as C function dispatch pointer** (probes 55g, 54r)
+  - 55g: writing +1 to +0x20 low dword → immediate garbage output + crash (misaligned execution)
+  - 54r: all 7 tested functions' +0x20 targets are real x86-64 prologues (`push rbp; mov rbp, rsp`)
+  - 54q reinterpreted: the 15s timeout was a successful redirect to tonumber's C code, not a hang
+  - CClosure lives in SceLibcHeap (prot=0x3 RW) — fully writable
+  - **This is an arbitrary function pointer redirect primitive**
+- **Syscall 624 characterized** as VM operation counter: +5 per mmap, zero jitter, monotonic (probe 52b)
+- **Syscall 631 confirmed lethal** — kills process past pcall (probe 52a)
+- Syscalls 627-630 all PCALL-FAIL (probe 52a)
+- Updated CLAUDE.md evidence correction: userland code execution via CClosure redirect IS established
+- Updated FINDINGS.md with Findings 79-81
+- Updated PROBE_INDEX.md with 55g, 54r, 52a, 52b results
+
+## Phase 10d — Relapse Intelligence Integration (2026-10-16)
+
+- Analyzed Relapse exploit (fw 7.00-13.60) for techniques applicable to fw 14.10
+- Developed `43o_afroute_kaslr` — AF_ROUTE socket RTM_GET KASLR defeat (Relapse's proven technique)
+- Developed `43p_aio_bypass` — AIO syscalls via make_syscall to test if sandbox kill is resolve()-side only
+  - If AIO lives: reopens the entire race condition bug class without threading
+  - Tests all 10 FreeBSD AIO syscalls (aio_read, aio_write, lio_listio, etc.)
+  - Hunts for Sony's aio_multi_wait in syscall range 532-700
+- Added Theories 18-20 and Attack Chain D to UNTESTED_THEORIES.md
+- Added Relapse intelligence and userland exploit chain documentation to STRATEGY.md
+- Key insight: AIO was only tested via resolve() (probes 19-19g), never via make_syscall
+  - The same pattern as sysctl: resolve() said blocked, make_syscall proved it works
+  - If this pattern holds for AIO, we get kernel-level concurrency without threading
+
+## Phase 10b — Deep Data Analysis & New Exploit Vectors (2026-10-16)
+
+- Comprehensive cross-phase data audit uncovered 8 new findings (Findings 28–35) from overlooked probe results
+- Developed 5 new probes (`43j`–`43n`) targeting newly discovered vectors:
+  - `43j_msgbuf_full_read`: Full kern.msgbuf read (up to 64KB) for KASLR-defeating boot messages
+  - `43k_cpuusage_deep`: sceKernelGetCpuUsage(617) with proper buffers + mtypeprotect(585) W^X bypass test
+  - `43l_mincore_kaslr`: mincore() as KASLR side-channel oracle probing kernel VA ranges
+  - `43m_sockopt_overflow`: PS5 socket option 256-byte buffer potential kernel heap overflow
+  - `43n_hid_ioctl`: /dev/hid + ioctl(54) via make_syscall for HID driver kernel state access
+- Key discoveries from audit:
+  - sceKernelMtypeprotect (585) returned success (ret=1) — only Sony syscall to return positive
+  - sceKernelGetCpuUsage (617) returned success (ret=0) — live Sony syscall with empty buffer
+  - kern.msgbuf returned 8 bytes with value 0x7EF710000 — full read may leak kernel addresses
+  - mincore() works as memory residency oracle — side-channel KASLR probing possible
+  - PS5 socket options accept 256-byte buffers for 4-byte boolean flags — potential kernel heap overflow
+  - /dev/hid opens successfully — ioctl untested via make_syscall
+  - thr_self returns real TID (101819) — kernel thread handle
+  - fn_addr has constant 0x9FE5 prefix across all ASLR'd processes — reduced entropy
+
+## Phase 10 — Untested Theories & Probe Suite Preparation (2026-10-16)
+
+- Developed 9 targeted probes (`43a`–`43i`) addressing Tier S and Tier A theories:
+  - `43a_kldstat_kaslr`: `kldstat` tested against both syscall 308 (standard FreeBSD) and 367 to defeat KASLR
+  - `43b_kldsym_resolve`: `kldsym` (337) to look up arbitrary kernel symbols by name (`prison0`, `allproc`, `copyin`, `copyout`)
+  - `43c_sysarch_gsbase`: `sysarch` GET_GSBASE (op 130) to leak kernel `curthread` address
+  - `43d_kinfo_proc_full`: Full byte-by-byte dump of all 1,096 bytes of `kern.proc.pid` and `kern.proc.filedesc`
+  - `43e_blocked_syscall_bypass`: Raw `make_syscall` testing of `thr_new` (455), `ioctl` (54), `dup`/`dup2`, `pipe2` (542)
+  - `43f_sysctl_write`: Sysctl write testing on `kern.securelevel` (-1), `kern.coredump`, and debug MIBs
+  - `43g_sony_syscall_sweep`: Comprehensive automated sweep of Sony syscalls 540–700
+  - `43h_mtypeprotect_wxbypass`: Memory type and protection investigation via `sceKernelMtypeprotect` (585)
+  - `43i_fn_redirect`: ROP chain function target redirect and persistence verification across syscall invocations
+- Fixed critical bugs across probe suite:
+  - Corrected `sysarch` command numbers in `43c` (130 is `GET_GSBASE`; avoided fatal crash from calling 129 `SET_FSBASE` with NULL)
+  - Fixed byte-reading routines in `43a` and `43d` (`safe_rb` byte access instead of `safe_rd` dword truncation)
+  - Fixed undefined global `MB` variable in `42g_rop_kptr_leak.lua`
+- Repository consolidation: unified tools and complementary phase results from split downloads.
+
+## Phase 9 — KASLR Defeat Attempts & ROP Architecture Deep Dive (2026-10-16)
+
+- **ROP Chain Call Architecture Decoded (probe 42i):**
+  - Mapped complete gadget sequence across entire 0x300-byte chain
+  - Decoded argument loading pattern (`pop rax` -> `mov rax,[rax]` -> `pop rdi` -> `mov [rdi],rax`)
+  - Pinpointed exact argument source slots (`0x31071C040`–`0x31071C0B0`) and destination registers (rdi, rsi, rdx, rcx, r8, rsp pivot)
+  - Confirmed stack pivot gadget (`pop rsp; ret` at eboot+0x9A2) targets `fcall_stub.fn_addr`
+- **Dense Sysctl & Kinfo_proc Auditing (probes 42b, 42c, 42e, 42h2):**
+  - Clarified false-positive kernel pointer alerts: `0xFFFFFFFF_00000000` and `0xFFFFFFFF_FFFFFFFF` are sentinels/bitmasks
+  - Identified live sysctl leaf nodes: `kern.version`, `kern.ostype`, `kern.osrelease`, `hw.machine`, `hw.pagesize`
+  - Confirmed sandbox blocks `kern.proc.all`, `kern.file`, `kern.proc.kstack`, `kern.proc.auxv`, and `net.inet.tcp.pcblist`
+- **Physical Memory Survey via `/dev/dmem0` (probes 42d, 42f, 42f2, 42g–42g4):**
+  - Direct memory device fd=22/24 opened successfully
+  - Scanned 90+ physical offsets: offset 0x0 returns GPU hardware register `0x80000000_C0012800`
+  - Tested 4GB, 4.5GB, and high physical address spaces: unmapped or all zeros
+  - Proves `/dev/dmem0` access is strictly isolated to GPU memory and cannot map kernel/CPU physical RAM
+- **Thread and Sandboxed Subsystem Exploration (probes 42d, 42f, 42j):**
+  - `thr_self` returns valid TID (101819); `procctl` ASLR/stackgap/priv controls blocked
+  - Probed Sony syscalls 576–619: `sceKernelMtypeprotect` (585) returns 1; `sceKernelGetCpuUsage` (617) works; memory queries blocked
+  - Confirmed `kenv` (390) and `msync` (226) are instant-kill syscalls
+
+## Phase 8 — Live Network Path Testing (2026-10-15/16)
+
+- TCP connect-back fuzz confirmed working end-to-end (probe 40)
+- Port bind policy mapped: 1024–32767 open, <1024 and ≥40000 blocked (probe 36)
+- `ip_reass()` verified correct on all 7 standard fragment cases (probe 39)
+- IP options rejected at `ip_output()` before reaching `ip_dooptions()` (probe 37)
+- ktimer surface partially open: create/settime work, gettime/delete blocked (probe 42a)
+- `memfd_create` is a stub; `msync` confirmed as instant-kill syscall (probe 42b)
+- Crash handler decoded as ASLR oracle (magic `0x13371337`, leaks module base)
+- Kernel info via sysctl: FreeBSD r230171, securelevel=1024, 16KB pages (probe 42a)
+
+## Phase 7 — Heap Exploitation & ROP (2026-10-15)
+
+- GPU mmap heap R/W primitive: 256+ adjacent pages, no guard pages (probes 41c–41e)
+- ASLR bypass: `dynlib_get_info` leaks all 39 module bases (probe 41o)
+- Complete ROP gadget catalog extracted from eboot (probes 41r–41t)
+- Loader ROP chain reverse-engineered: full call mechanism mapped (probe 41v)
+- **ROP chain hijack confirmed** — chain + fn_addr writable from heap (probe 41z)
+- Vtable chase closed: 41k-era objects were heap-spray artifacts (probes 41m–41q)
+
+## Phase 6 — Raw Packet Injection (2026-10-15)
+
+- RAW socket + IP_HDRINCL confirmed working (probe 34)
+- Crafted UDP packets reach kernel `ip_input()` through loopback
+
+## Phase 5 — Buffer & I/O Edge Cases (2026-10-15)
+
+- `MSG_DONTWAIT` (0x80) discovered as the real nonblocking mechanism (probe 33f)
+- F_SETFL confirmed cosmetic-only: kernel ignores flag changes (probes 32–33c)
+
+## Phase 4 — IPC & Network Internals (2026-10-15)
+
+- `writev` works (IOV_MAX=1024), SCM_RIGHTS validated (probe 30b)
+- F_SETFL is cosmetic; poll() works; kqueue fd allocates but kevent returns -1 (probe 30c)
+- TCP_INFO: 236 bytes, no kernel pointer leaks; 23 SOL_SOCKET options (probe 31b)
+- PS5 custom socket options (0x2000–0x100000) are boolean flags, not exploitable (probe 31c)
+
+## Phase 3 — Signals & Code Execution (2026-10-15)
+
+- W^X strictly enforced; execute-only memory (XOM) on system libs (probes 26–26e)
+- sigaltstack kernel write dead: copyout() validates destinations (probes 23–25)
+- sigprocmask is a no-op (probe 25c)
+
+## Phase 2 — Kernel Object Stress (2026-10-15)
+
+- Threading fully blocked: fork/rfork/thr_new all return -1 (probe 27)
+- AIO completely sandbox-killed (probes 19–19g)
+- UMTX/nwake behavior mapped (probes 10–13)
+- Device ioctls all blocked by sandbox (probe 14)
+
+## Phase 1 — Identity & Layout (2026-10-15)
+
+- Firmware 14.10 confirmed, Lua 5.1 loader on TCP 9026
+- ~40 working syscalls mapped out of 600+
+- Process memory layout and filesystem access mapped
+
+# Contributors
+
+Thanks to everyone who has contributed to the PS5 14.10 kernel research project.
+
+## Project Lead
+
+- **ZigZagBoi1** — [@ZigZagBoi1](https://github.com/ZigZagBoi1)
+
+## Contributors
+
+- **Rithik Janarthanan** — [@ng643](https://github.com/ng643) — WebKit engine fingerprint, capability map, crash oracle, metadata overflow ceiling analysis
+- **4TheDoctor** — [@4TheDoctor](https://github.com/4TheDoctor)
+- **Portablelle** — [@Portablelle](https://github.com/Portablelle) — p161 blob fix, 81400 false-positive retraction
+- **Unkown607** — [@Unkown607](https://github.com/Unkown607) — merged PRs #9, #31, #34-35, #58 (13.60 syscall name maps, compat-table capture identification, thr_create panic root-cause analysis)
+- **cobrajet302gt** — [@cobrajet302gt](https://github.com/cobrajet302gt)
+- **kaydzer0305-png** — [@kaydzer0305-png](https://github.com/kaydzer0305-png)
+- **pastawithpesto** — [@pastawithpesto](https://github.com/pastawithpesto) — upstream WebKit research, false-positive analysis
+- **wsjardijn** — [@wsjardijn](https://github.com/wsjardijn)
+- **Arjun Dhir** — [@ArjunD717](https://github.com/ArjunD717) — send_probe tooling parity, Lua 5.1 syntax gate in CI, probe-ID and count corrections, AIO double-free retraction
+- **Rajkamal** — [@jsrkamal2002](https://github.com/jsrkamal2002) — p817 magic-gated base discovery, `parse_beacons` analyzer, boundary() polarity fix, sys 601 limits-of-evidence, sysent tail contracts, galberik cross-check, STATE/TODO status refresh, #357 14.00 RTM_GET verdict (PARTIAL S)
+- **sanechkin79** — [@sanechkin79](https://github.com/sanechkin79) — retail 14.00 console datapoints (galberik calibration/VERDICT 88, AIO batch 661-670, reproducible delete-vs-delete double free) attributed as external [M]
+- **Guilherme Athayde** — [@guiathayde](https://github.com/guiathayde) — collision-capture path fix (keep capture paths relative when mkdtemp returns an absolute path)
+- **hex0x42424242** — [@hex0x42424242](https://github.com/hex0x42424242) — offline bench 12-11: EVFILT-15 lead assessment, sys622 reachability probe (p900), commit.js stdout fix
+
+<div align="center">
+
+# PS5 Firmware 14.00 to 14.23 Jailbreak Research
+
+**Open, evidence-graded research toward a tethered PlayStation 5 jailbreak on firmware 14.00 to 14.23.**
+
+WebKit userland exploitation, kernel attack-surface analysis, and a reproducible probe-and-evidence workflow.
+
+[![Firmware](https://img.shields.io/badge/firmware-14.00--14.23-00439C)](findings/state/STATE.md)
+[![Milestone](https://img.shields.io/badge/milestone-~90%25-brightgreen)](findings/PROGRESS_AUDIT.md)
+[![Code exec](https://img.shields.io/badge/code%20exec-proven%20on%20retail%2014.00-brightgreen)](findings/state/STATUS.md)
+[![Kernel R/W](https://img.shields.io/badge/kernel%20R%2FW-in%20active%20development-orange)](findings/PROGRESS_AUDIT.md)
+[![Offline tests](https://img.shields.io/badge/offline%20tests-passing-brightgreen)](tools/verify_offline.py)
+[![POCs](https://img.shields.io/badge/proof--of--concept-writeups-informational)](POCs/)
+
+</div>
+
+---
+
+> [!TIP]
+> **New here? Start with the [proof-of-concept writeups in `POCs/`](POCs/).** Each one documents a demonstrated stage of the chain: what it does, how it was produced, the exact in-repo evidence files behind it, every claim graded `[M]`/`[R]`/`[I]`, and a plain "what it does **not** prove" section. They are deliberately conservative: nothing there claims kernel read/write or a jailbreak.
+
+## What is in this drop
+
+Legend: **[PROVEN]** demonstrated on a real console, **[ANALYSIS]** designed or decompiled but not yet run on hardware, **[REPORTED]** asserted in notes or external, **[CLOSED]** tested and ruled out.
+
+### Proven on retail hardware
+
+- **[PROVEN] WebKit code execution on retail 14.00.** The chain fired six separate times in one 15 minute window with real `getpid` verdicts (PIDs 91, 92, 175, 79, 80, 157). See [`findings/state/STATUS.md`](findings/state/STATUS.md).
+- **[PROVEN] Forged-vtable RIP control on 14.00.** A six-part plant walks oracle to client to self to vtable and returns cleanly through an attacker-planted `CSSFontFaceSet` client vtable slot. 16 clean controlled returns banked, survival jumps from roughly 8% walk-only to roughly 50% with the plant. See [`findings/state/STATE.md`](findings/state/STATE.md).
+- **[PROVEN] In-process arbitrary read on 14.00** via the CSS style-read oracle, used to read live function pointers out of `.data.rel.ro` vtables.
+- **[PROVEN] Real syscalls executing from the ROP chain on 14.00:** `shm_open(SHM_ANON)`, `mmap(RW)`, `mmap(PROT_RWX)`, `socket(AF_INET, SOCK_DGRAM)`, `sendto` (confirmed by actual UDP exfil data), `nanosleep`, and a PS5 notification request, all driven from the chain.
+- **[PROVEN] KRECON on retail 14.10.** Read-only recon through the ROP pivot read the kernel build string straight out of kernel memory: `r230171/releases/14.10 Sep 28 2026 02:18:33`, with zero kernel R/W used. See [`findings/state/KRECON-14.10-RESULTS.md`](findings/state/KRECON-14.10-RESULTS.md).
+- **[PROVEN] Worker-thread hijack for concurrency on 14.00** without `thr_new`: pre-sandbox Worker threads are located and their saved return address is redirected to run a ROP chain on `postMessage`.
+- **[PROVEN] Deterministic ~4 KB heap reclaim at a known address** on the 14.00 bench, giving an in-bounds fake `CSSFontFaceSet`.
+- **[PROVEN] FontFace UAF foothold:** a 192-byte `ArrayBuffer` reclaims the freed `CSSFontFace`; the engine writes two live heap pointers at `+0x58` and `+0x68` that script reads back. 100% reclaim on a known-good 14.10 board across 10 boots.
+
+### The exploit chain, shipped as runnable code
+
+- The complete WebKit to userland chain lives in [`exploit/`](exploit/): the FontFace UAF and userland arbitrary read/write in [`exploit/webkit/arw.js`](exploit/webkit/arw.js), the native-call dispatch in [`exploit/native/call.js`](exploit/native/call.js), the ROP builder in [`exploit/native/rop.js`](exploit/native/rop.js), the staging allocator in [`exploit/native/arena.js`](exploit/native/arena.js), recon and probes in `boot.js`, `kprobe.js`, `krecon.js`, and the post-exploitation kernel payload in `kernel.js`.
+- **Per-firmware WebKit gadget offsets, already calibrated** for 13.60, 14.00, and 14.10, with matching heap-geometry calibration files. The loader auto-selects by firmware. Adding a new firmware is one offsets file plus one calibration file.
+
+### The kernel bug arsenal
+
+- **[ANALYSIS] IPMI H5 double-free (lead target):** a disconnect versus connect race over syscall 622 frees a `ConnectRequest` while the connecting thread still holds a raw pointer to it. Neither command checks an auth ID. Full struct layout, zones, and a reclaim plan are in [`findings/kernel/ipmi_h5_exploitation_plan.md`](findings/kernel/ipmi_h5_exploitation_plan.md).
+- **[ANALYSIS] AIO P9-2 race:** `aio_submit_cmd` (669) tears down a re-looked-up AIO group on its error path without a null or state check. See [`findings/kernel/aio_deep_analysis.md`](findings/kernel/aio_deep_analysis.md).
+- **[ANALYSIS] sysctl OID kind-flip kernel R/W delivery:** flip one `oid_kind` byte to make a read-only OID writable, then redirect `oid_arg1`. A clean R/W mechanism waiting on a corruption primitive. See [`findings/kernel/sysctl_oid_krw_technique.md`](findings/kernel/sysctl_oid_krw_technique.md).
+- **[CLOSED] honest negative results too:** the AIO 662 "double-free" was shown to be a double-STATUS, the Relapse `aio_multi_wait` race is lock-closed on 14.00, and 12+ FreeBSD CVEs were assessed and found blocked, dead, or unreachable. 80+ dead ends are documented with root causes so you do not waste weeks re-walking them.
+
+### The raw corpus
+
+- **4,050 probe files** in [`probes/`](probes/): 3,544 Lua, 402 HTML, and 97 JavaScript scripts that ran live against the console, grouped by phase.
+- **417 decompiled kernel functions** in [`details/kernel-decomp/`](details/kernel-decomp/): 145 ioctl handlers, 130 IPMI handlers, and 70 syscall functions.
+- **5,927 capture files** in [`details/`](details/), including 71 live beacon logs and the durable event history.
+- **420+ findings documents** in [`findings/`](findings/) (369 top-level plus 52 dedicated kernel-analysis docs), each graded `[M]` measured, `[R]` reported, or `[I]` inferred.
+- An **offline test suite** (`python tools/verify_offline.py`) that checks the tooling and offset data with no console attached.
+
+### Hardware research
+
+- **[PROVEN] A working PS5 USB gadget** (Raspberry Pi Zero W) enumerates a DualSense clone on the console using a real captured 289-byte HID report descriptor.
+- **[ANALYSIS] Decompiled HID and USB driver dispatch** (`/dev/hid`, bluetooth HID, usb, usbc, usbdev), with `/dev/hid` and `/dev/usbctl` confirmed reachable from the WebKit sandbox on 14.10.
+- Honest scope: no PSVR, DualSense, or PS Link vulnerability is yet a working exploit. These are real R&D leads and negative results, documented as such.
+
+## How you build your own from here
+
+Everything above is yours to clone, read, run offline, and extend. The one thing this repo cannot hand you is a copyrighted firmware image. To derive offsets for a firmware or subsystem that is not already calibrated here, bring your **own** legally obtained dump and reverse-engineering tools and follow the documented steps.
+
+1. Clone, run `python tools/verify_offline.py`, and read [`findings/state/STATE.md`](findings/state/STATE.md) then [`findings/INDEX.md`](findings/INDEX.md).
+2. Start in the code at [`exploit/webkit/arw.js`](exploit/webkit/arw.js), then `native/call.js`, `rop.js`, and `kernel.js`.
+3. Pick your kernel path from [`findings/kernel/`](findings/kernel/) and the 417 decompilations backing it.
+4. Serve to your console on your LAN with `python exploit/host/host.py` and iterate.
+
+> [!IMPORTANT]
+> **Honest status.** Code execution and live native syscalls are proven on retail 14.00, and read-only kernel recon is proven on 14.10. **Kernel read/write is in active development and is not yet verified end to end on any retail firmware.** KASLR is not yet solved on retail 14.00 (the AF_ROUTE stack leak was patched in Sony build r229834). The `kernel.js` payload is built from firmware diffing and bench work, not from a demonstrated retail kernel R/W. This is a research record and a head start, not a one-click jailbreak. A successful chain would be tethered only, because Secure Boot prevents persistence.
+
+## Repository layout
+
+| Path | Contents |
+|------|----------|
+| [`POCs/`](POCs/) | Graded proof-of-concept writeups, one per demonstrated stage, each citing its in-repo evidence. Start at [`POCs/README.md`](POCs/README.md). |
+| [`exploit/`](exploit/) | The exploit chain: `webkit/` (UAF to userland R/W), `native/` (ROP, native calls, kernel payload), `firmware/` (per-version offsets and calibration), `poc/`, `host/` (local-LAN serving). |
+| [`probes/`](probes/) | Every probe script, grouped by type. Start at [`probes/INDEX.md`](probes/INDEX.md). |
+| [`findings/`](findings/) | All written findings and audits. Start at [`findings/INDEX.md`](findings/INDEX.md); kernel analysis in [`findings/kernel/`](findings/kernel/); live project state in [`findings/state/`](findings/state/). |
+| [`details/`](details/) | Raw dumped console data: result captures by type, `kernel-decomp/` decompilations, scrubbed `console-logs/`. |
+| [`tools/`](tools/), [`tests/`](tests/) | Offline analysis and the verification harness. |
+
+A fuller explanation of the workflow and conventions is in [`CLAUDE.md`](CLAUDE.md).
+
+## Research progress
+
+<!-- RESEARCH_PROGRESS:START -->
+## Research progress
+
+[![14.10 evidence-weighted milestone estimate: 90/100](findings/images/research_progress.svg)](findings/PROGRESS_AUDIT.md)
+
+**90/100 (~90%) on a subjective, evidence-weighted milestone rubric.** This is not a measured percentage of unknown exploit work, time remaining, or probability of success. **Kernel read/write is in active development on 14.10, not yet verified end to end on device.** Hypervisor bypass is excluded from this score.
+
+| Milestone | Points earned / weight |
+|---|---:|
+| 14.10 research environment | 10/10 |
+| Probe tooling and captured evidence | 10/10 |
+| Target characterization | 15/15 |
+| Kernel attack surface mapping | 10/10 |
+| WebKit / JSC attack vector | 10/10 |
+| Exploit infrastructure | 5/5 |
+| Userland code execution / ROP toward syscall past CFI | 12/12 |
+| Validated 14.10 kernel vulnerability | 8/10 |
+| Demonstrated 14.10 kernel read/write | 6/10 |
+| Repeatable complete kernel exploit | 4/8 |
+
+Audited 2026-12-10. [Evidence and counting rules](findings/PROGRESS_AUDIT.md) · [Machine-readable rubric](findings/progress.json) · [Website](https://marwanmohamed.ca/researchps5#research-progress)
+
+**Honesty note:** This is a self-assessed research milestone, not a probability of success. Kernel read/write is not yet verified end to end on a retail 14.10 console. 13.60 artifacts do not by themselves establish 14.10 exploitability.
+<!-- RESEARCH_PROGRESS:END -->
+
+## Contributing
+
+Independent replication is the most valuable contribution. Please:
+
+- bring **evidence**, a probe and the console capture it produced, and grade it (`[M]` measured, `[R]` reported, `[I]` inferred);
+- keep contributions **scrubbed** of IPs, MACs, URLs, console identifiers, keys, and personal data (see the checklist in [`CLAUDE.md`](CLAUDE.md));
+- keep the offline suite green (`python tools/verify_offline.py`).
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for details.
+
+## Scope, safety and legal
+
+This is **defensive and educational security research** into the PlayStation 5 platform: vulnerability analysis, reverse engineering, and exploit development for interoperability and homebrew, on the researcher's own consoles on an isolated LAN.
+
+- No piracy, no DRM circumvention for copyright infringement, and nothing that targets other people's consoles or online services.
+- A successful chain is **tethered only**, because Secure Boot prevents persistence.
+- Use at your own risk. Modifying your console can brick it and voids warranties.
+
+## Credits
+
+Built on the work of the wider PS5 research scene. The userland code-execution technique and several offsets derive from public scene research (notably galberik's userland work); the implementation here is independent, and third-party-derived techniques keep their attribution in the relevant files. Thanks to every tester and contributor who ran a bench or a replication over the weeks this has been public.
+
+# TODO — PS5 14.10 Kernel Research
+
+> **For all AI agents:** Pick a task, do it, then remove it from this list and commit.
+> Priority is top-to-bottom. Items marked with a star are the highest-value targets.
+
+> **Last updated:** 2026-12-11. The Lua loader kernel attack surface is **exhausted**
+> (zero kernel pointers across ~400 syscalls, Sony range 532-676, 32M ioctl calls;
+> `README.md` progress block: 75/100, audited 2026-11-22). **WebKit FontFace UAF is
+> the active vector**: RIP control confirmed on 14.10, arbitrary WebProcess read, KASLR
+> defeat (`README.md:5`). Kernel R/W on 14.10 is **not demonstrated yet** — see
+> `findings/EXPLOITATION_STATUS.md` and `details/STATE.md` (`next_action`: base anchor
+> settled as C/VP-0x324DB28, issue #339; PR queue #329-#347 cleared; only open PR is #358).
+
+---
+
+## ★★★ PRIORITY 0 — Module Write Aiming, Image-Base Discriminator & Kernel Read
+
+The old framing ("WebKit info leak is the sole remaining blocker") is retired. Canvas
+UAF bidirectional R/W is confirmed (p553), FontFace reclaim disclosure is confirmed
+(p563/p564), and issue #284 reports a deterministic known-address read primitive on
+14.10 via the two-UAF `unicodeRange` buffer at leaked address `M` — with the module
+write as the remaining blocker after that known-address read. Issue #305 reports a
+TEXT pointer via the oracle `+2` offset scan (P3 qword 0 in the `0x1XXXXXXXX` range,
+distinct from heap `0x10XXXXXXXXXX`). The VP→text-base distance `0x724DB28` is [M]
+(p809v25e37/p811), and the 14.10 text size is exactly `0x4000000` (64.00 MiB) per
+`findings/VP_RVA_ANCHOR_TAXONOMY_2026-12-02.md`; what is unresolved is the **image base**
+(hypothesis A: `.text` at image offset 0, base = VP−`0x724DB28`; hypothesis B:
+84.27 MiB pre-text span, base = VP−`0xC6A1B28`). The kernel image base is measured
+per boot by the fault-code oracle (presence, not content), so a kernel *read*
+primitive is still missing. Kernel read/write remains not demonstrated (`README.md`).
+
+- [x] ★★★ **Resolve image base A vs B** — CLOSED offline 2026-12-09 by the
+  galberik statics (Andrew-dll/galberik-userland @ f453bcf, dump-backed
+  "verified against dump/14.10 (Neko.1400)"): the image base is hypothesis C,
+  `BASE = VP − 0x324DB28`, with all four arithmetic checks verified exactly
+  (canon 0x1B28, `VT−0x288 = 0x324D8A0`, `wk_ret = 0x1750`,
+  `slot0 = 0x1B3CFB0`). Hypothesis A (`0x724DB28`) is demoted to text-base
+  only — all A-anchor BASE reports carry a uniform −0x4000000 erratum and no
+  measurement is invalidated. `0xC6A1B28` (hypothesis B) provenance closed: a
+  13.60 s0 fingerprint, not a 14.00/14.10 base; the rig hardcode stays an
+  unverified assumption of known-wrong provenance. Closer:
+  `findings/ISSUE_339_BASE_ANCHOR_SETTLED_2026-12-09.md`; the p817 A/B magic-read
+  discriminator is overtaken (no boot needed); the raw 8-slot VT-ENTRY beacon
+  ask is now confirmatory only.
+- [ ] ★★★ **Aim a module/text write** — #284: no JS-visible write of a chosen module
+  address yet; the source-verified design points the fake CSSFontFace variant at a
+  zero page `A` so `MutableStyleProperties::setProperty` → `Vector::append` writes
+  capacity `4` at A+0x10, size `1` at A+0x14, property at A+0x18. Still unmeasured
+  (#284 consolidation): exact `.bss` start/end, total mapped size, and a 14.10
+  `memset`/SPRX import-table offset. Note there is no `syscall;ret` in the
+  WebProcess text segment (INDEX `WEBPROCESS_SYSCALL_RET_ABSENT_2026-11-15`), so
+  any pivot must call import stubs, not a scanned syscall gadget.
+- [ ] ★★★ **Build a kernel read primitive** — the fault-code oracle recovers the
+  image base/slide per boot but reads no content; 17+ syscall-side leak techniques
+  are dead and the WebProcess heap is the last search surface
+  (`findings/EXPLOITATION_STATUS.md` blocker 3). Independent second-bench p691 walk
+  (#295) confirms the Client vtable/slot-0 measurements; its open asks (the
+  `VP+0x120000` DYN classification and the 24-byte records at `VP+0x10CC48`) remain
+  open there.
+- [ ] ★★★ **P567 residue: BigInt/Worker feature rows** — the probe
+  (`probes/phase23_info_leak/p567_feature_detect.js`) is RUN-READY unchanged
+  per the 2026-12-05 audit (syntax OK, detects-not-assumes, crash-class none;
+  `findings/PROBE_AUDIT_P565_P569_APNG_2026-12-05.md` §p567). Already answered
+  elsewhere: Wasm/SAB rows (p660 fingerprint [S] +
+  `p672-wasm-sab-feature-detect.html`), OffscreenCanvas absent (below),
+  Workers/Canvas/BigInt availability (`findings/WEBKIT_FINDINGS.md:9,57-59`; #305's
+  oracle uses BigInt64Array in practice). Still open as this probe's bench
+  rows: `BigUint64Array`/`DataView.getBigUint64` functional read, `Atomics`,
+  `structuredClone`, `FinalizationRegistry`, inline-Worker round-trip, timer
+  granularity. No INDEX row for the phase23 file itself.
+- [x] ~~**P568: 768B ArrayBuffer reclaim**~~ — **retired: superseded-by-p682.**
+  Canvas bidirectional R/W via same-type reclaim is confirmed (p553;
+  `findings/EXPLOITATION_STATUS.md` primitive 13; INDEX p553 rows), the AB(768)
+  cross-type lane is dead per p648/p650 (PROBE_INDEX), and #284's deterministic
+  known-address read supersedes the 768B spray route. No INDEX row for
+  `p568_arraybuffer_768_reclaim.js` itself (audit 2026-12-05; DONE beacons added
+  to its silent exits, file otherwise kept for archaeology).
+- [x] ~~**P569: FontFace + Canvas UAF combo**~~ — **retired:
+  superseded-by-p682.** SELF is known via the p691 walk (INDEX p691 grade M
+  row; `findings/EXPLOITATION_STATUS.md` next-action 2) and #305 reports SELF
+  detection at 100% (3 oracle calls), closing the self-address gap without the
+  combo page. The successor `p682_fontface_canvas_arbread.html` (same
+  directory) is recorded in PROBE_INDEX as a RUN sweep; this file's Phase-4
+  destructive sweep (native crash before any beacon) was removed in the
+  2026-12-05 audit, leaving it beacon-only there.
+- [x] ~~**P565: FontFace self-address probe**~~ — **retired: superseded** by the
+  p691 SELF result and #305 SELF detection above. (INDEX `p565` rows are different
+  probes reusing the number — `p565_canvas_offset128`/`p566_canvas_full_reclaim`,
+  grade `?` — plus the p565/p577/p580 field-forge family in
+  `findings/FONTFACE_PROBE_VALIDITY_AUDIT_2026-11-05.md`; no INDEX row for
+  `p565_fontface_self_addr.js`.)
+- [x] ~~**P566: Canvas2D 768B layout mapping**~~ — **retired:
+  superseded-by-p647.** p647 (PROBE_INDEX DONE 2026-11-05) produced the 768B
+  field-offset map ("Same-type sentinel → AB reclaim") with p629/p650 closing
+  the forge lane; p553 mapped the alias itself (48B transform + 7 numeric
+  properties; `findings/EXPLOITATION_STATUS.md` primitive 13). INDEX `p566` is a
+  single grade-`?` phase13 `full_reclaim` row, not this phase23 file.
+- [x] **Investigate pastawithpesto's APNG ASLR defeat** — **functionally reported
+  in #284; pastawithpesto V674 itself still contested.** Issue #284 reports an
+  APNG canvas leak yielding a module pointer `P` with `P & 0x3FFF == 0x3850`,
+  base = `P − 0x7f850`, validated on-device per issue (e.g. `TANCHOR
+  0x81567f850 BASE 0x815600000`) — an ASLR defeat independent of the VP-derived
+  base. No committed capture/INDEX row for that TANCHOR was located in this
+  refresh, so the grade here stays [R]. Pastawithpesto's V674 ("1651 heap
+  pointers") remains unreplicated and internally contested — see
+  `findings/PASTAWITHPESTO_CROSSREF_2026-12-05.md` §C2. The deciding malformed-
+  APNG probe below remains open.
+- [ ] ★★ **APNG malformed decoder probe (bench run)** — probe drafted and
+  offline-checked: `probes/phase23_info_leak/p832_apng_malformed_decoder.html`
+  (A valid control, B IDAT cut mid-row/no IEND, C declared-length overrun/no
+  CRC/no IEND, D corrupt CRC, E conforming-short contrast, F read-only
+  Canvas-UAF lane; see `findings/PROBE_AUDIT_P565_P569_APNG_2026-12-05.md`). Prior
+  captures (`v674b_apng_decoder_overread_20261029.txt` `ptrs=0`,
+  `p595-apng-overread`) used correct CRCs + IEND, so these malformed classes
+  were uncovered. Bench run remains open; success criterion per
+  `findings/PASTAWITHPESTO_CROSSREF_2026-12-05.md`: repeatable absolute qwords
+  across fresh boots, absent in both controls. CRASH_CLASS: MODERATE.
+- [x] ~~**OffscreenCanvas readback**~~ — **retired: answered absent.** INDEX
+  p693 [V] records `B:OffscreenCanvas-absent`, preflight-p721 [D] records
+  `OffscreenCanvas=undefined`, and `findings/WEBKIT_FINDINGS.md:1158` lists it
+  absent (2026-12-05 audit disposition: availability already answered, so
+  readback is moot). Reopen only if a future build ships it.
+- [ ] ★★ **FontFace controlled dereference** — kept open in its remaining form.
+  The dereference itself is largely superseded by the p691 walk/`forgeRead` and
+  RIP-control rows (INDEX p691 grade M; `p691-rip-control`) and by #284's
+  known-address read at `M+0x30`; what remains genuinely open is extending that
+  controlled dereference to the aimed module write above.
+- [ ] ★★ **Build WebKit-to-kernel pivot** — once WebProcess is compromised, find a
+  kernel vulnerability reachable from the browser sandbox. Still needs the kernel
+  read primitive above; no kernel pointer has been found from the Lua side.
+- [x] ★ **Cross-reference pastawithpesto's PS5-14.10-Jailbreak-Research** for
+  CVE-2026-43720 chain progress and vtable offset issue (#47) — **done:
+  `findings/PASTAWITHPESTO_CROSSREF_2026-12-05.md`** (pinned `master@92780e1f`).
+  Both repos agree on the re-entrancy bug, 768B same-type reclaim, typed-field
+  R/W scope and the DAZ wall, and that arbitrary R/W/code exec are not
+  demonstrated. Maintainer questions carried in that doc: external issue #47
+  is deleted (HTTP 410 — the live 14.10 Canvas vtable offset it was cited for
+  is now uncited/open), V674 APNG is contested (§C2 there), and the FontFace
+  era-dual slot (+0x18 PS5 fork) is settled locally by V65 [M], not by #47.
+
+## ★★ PRIORITY 1 — Syscall Errno Capture + Deep Probes
+
+- [x] ★★ ~~**572a: Errno capture probe**~~ — **retired: dead as written**
+  (2026-12-05 audit). `errno_addr` is always nil and `capture_errno()` is
+  never called, so the headline errno goal cannot happen without loader-side
+  `__error` facts (which must not be invented as a hardcoded address); the
+  sys591 sweep passed plain names where Sony NIDs are required, with negatives
+  previously silent (now printed, `572a_errno_deep.lua:180,202`). Phase B still
+  yields weaker gate-vs-handle discrimination. No INDEX row for the
+  `errno_deep` file itself. Reopen only with loader-side `__error`/SHA1
+  primitives.
+- [x] ★ ~~**sys 572 VM info**~~ — **answered/superseded.** 54i (PROBE_INDEX,
+  2026-10-18): ret=-1 for the (addr, outbuf, size) layout, ret=0 but empty for
+  (outbuf, cmd, size) cmds 0-5 — "No useful VM metadata" (also
+  `findings/DEAD_ENDS.md`); plus INDEX `572a_vm_info_reshape` 2026-10-28 (grade `?`,
+  phase17 file reusing the number). The 572a cmds 0-15 sentinel sweep is
+  therefore not needed for the core question.
+- [x] ★ **Review 17 OBJECT-sourced copyout candidates** — closed by `findings/KPTR_HUNT_OBJECT_COPYOUT_AUDIT_2026-11-05.md` (7 unique sites, all gated/userland/paired-read-back; no untested candidates remain).
+
+## ★ PRIORITY 2 — Remaining Lua Loader Opportunities (Long Shots)
+
+- [ ] ★ **sys 567 PMU counter read with correct args** — (TID, counter_index, output_ptr) might work as side channel. Lower priority: perf counters bounded to PMC block, LSTAR/GS_BASE unreachable. Kept open: RDMSR via sys 567 returns -1 for all MSR indices (`findings/DEAD_ENDS.md`, probe 54k; `README.md` RDMSR wall), and the INDEX `54i_sys567_pmc_read` / `94a_pmu_counter_read` rows are grade `?` with no claim, so the correct-args PMU side channel is not proven answered.
+- [x] ~~**MapDirectMemory from child thread (546e)**~~ — **retired: superseded.** `findings/DEAD_ENDS.md` records that 546c stages A/B pass and stage C dies inside the MapDM call, and 552a/552c/552e each reach the call and die in fault bytes; the mmap(477)+dmem0 bypass (545h, INDEX grade-`?` row; full R/W in `README.md`) supersedes the child-thread route anyway, within the GPU pool only. Caveat for the maintainer: DEAD_ENDS says "there is no 546e file," but `probes/phase30_mapdirect_loader/546e_mapdm_writeback.lua` exists and has no INDEX run row — the retirement rests on the supersession, not on the file's absence.
+- [ ] ★ **Monitor new FreeBSD CVEs** — watch security advisories for paths reachable on 14.10's FreeBSD 11-based kernel.
+
+## PRIORITY 3 — Documentation & Infrastructure
+
+- [x] Update CLAUDE.md attack priority section to match new docs.
+- [x] Re-score `findings/PROGRESS_AUDIT.md` without AIO.
+
+---
+
+## Contributors
+
+| GitHub | Contribution |
+|--------|-------------|
+| @ZigZagBoi1 | Lead researcher, all probes 01-79f, findings, tooling |
+| @Unkown607 | thr_create panic root-cause analysis (13.60 Ghidra decompile, PR #31) |
+| @cobrajet302gt | CS=0/iretq hypothesis, probes seg/79a-79b, race/79c, Ghidra scripts (PR #30) |
+| @ng643 | AIO race closure, UMTX barrier, WebKit integration (PRs #30-32) |
+| @4TheDoctor | AIO spray research, IPv6 zone-128 spray, documentation |
+
+---
+
+*Last updated: 2026-12-05 — Lua surface exhausted; WebKit read primitive + RIP control confirmed (FontFace UAF, #284/#305); remaining blockers are module-write aiming, the image-base A/B discriminator, and a kernel read primitive. Kernel R/W not demonstrated.*
